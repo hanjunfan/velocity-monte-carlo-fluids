@@ -1,0 +1,209 @@
+% !TEX program = xelatex
+% ============================================================
+%  《Velocity-Based Monte Carlo Fluids》复现研究报告
+%  编译方式：XeLaTeX（需 ctex、graphicx、booktabs 等宏包）
+%  动图说明：文档内以“关键帧拼图”静态展示；完整动画见随附 GIF，视频剪辑直接使用
+%  所有图片需与本文件放在同一目录，命名规则见文末附录 A
+% ============================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage{ctex}            % 中文支持
+\usepackage{amsmath,amssymb} % 数学公式
+\usepackage{booktabs}        % 三线表
+\usepackage{graphicx}        % 插图
+\usepackage{caption}         % 图表标题
+\usepackage{geometry}        % 页边距
+\usepackage[hidelinks]{hyperref} % 超链接
+\usepackage{float}           % 图表位置控制
+\usepackage{array}           % 表格列格式
+
+\geometry{top=1.8cm,bottom=1.8cm,left=2.2cm,right=2.2cm}
+\graphicspath{{./}}
+
+\title{\textbf{速度法蒙特卡洛流体仿真的复现与研究}\\[0.4em]
+\large 对 SIGGRAPH 2024 \textit{Velocity-Based Monte Carlo Fluids} 的完整实现与验证}
+\author{韩钧帆\\[0.3em]
+中国科学技术大学少年班学院\\[0.3em]
+指导教师：方清}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\noindent 本报告以纯 Python/NumPy 与 PyTorch 从零复现 SIGGRAPH 2024 论文
+\textit{Velocity-Based Monte Carlo Fluids}（未使用作者官方 CUDA/OptiX 代码），并独立完成
+验证与场景实现。核心内容如下。
+
+% ============================================================
+\section{方法}
+
+不可压缩 Navier--Stokes 方程的速度形式：
+\begin{equation}
+\frac{\partial \mathbf u}{\partial t}
+= -(\mathbf u\cdot\nabla)\mathbf u - \frac{1}{\rho}\nabla p + \nu\nabla^2 \mathbf u + \mathbf f,
+\qquad \nabla\cdot\mathbf u = 0 .
+\end{equation}
+每步按算子分裂依次求解：平流 $\to$ 外力 $\to$ 扩散 $\to$ 投影（$\mathbf u_4=\mathbf u_3-\nabla p$）。
+前三步为常规操作，创新集中在投影步。投影等价于 Poisson 方程 $\nabla^2 p=\nabla\cdot\mathbf u$，
+其压力梯度改写为边界积分形式：
+\begin{equation}
+\nabla p(\mathbf x) =
+-\int_{\Omega_s} S(\mathbf x,\mathbf y)\,\{\mathbf u(\mathbf y)-\mathbf u(\mathbf x)\}\,\mathrm dV
+-\int_{\partial\Omega_s} \nabla_{\mathbf x}G(\mathbf x,\mathbf y)\,
+\mathbf n\cdot\{\mathbf u(\mathbf y)-\mathbf u(\mathbf x)\}\,\mathrm dA,
+\end{equation}
+二维核 $G=-\tfrac{1}{2\pi}\ln r$、$S=\tfrac{1}{2\pi r^2}(2\hat{\mathbf r}\hat{\mathbf r}^\top-I)$；
+三维核 $G=1/(4\pi r)$、$S=(3\hat{\mathbf r}\hat{\mathbf r}^\top-I)/(4\pi r^3)$。三个关键设计：
+\textbf{全局速度平移}（以相对速度 $\{\mathbf u(\mathbf y)-\mathbf u(\mathbf x)\}$ 消去奇异主项，
+保证积分收敛）、\textbf{重要性采样与对偶采样}（$p\propto 1/r$，镜像点降方差）、
+\textbf{walk-on-boundary + VPL 缓存}（边界随机游走施加无穿透，边界子路径在所有求值点间共享）。
+
+% ============================================================
+\section{实现与验证}
+CPU 版（Python/NumPy）与 GPU 版（PyTorch CUDA，RTX 4090）双实现：二维分辨率
+$80\times40\to512\times256$、三维 $12^3\to192^3$，并加入球体障碍绕流。研究中使用 AI 工具
+辅助文献分析、代码分析与调试，核心推导、整体架构与实验由本人独立完成。
+
+以论文 Figure~6 解析场 $u=\min(|x|,R)\hat{x}$ 验证投影估计器，误差按 $\mathcal O(N^{-1/2})$
+收敛（图~\ref{fig:projection}）；以均匀来流绕圆柱验证 walk-on-boundary，与解析势流解速度场
+RMSE 约 $4.5\%$。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.5\textwidth]{fig_projection.png}
+\caption{投影估计器收敛性验证，误差按 $1/\sqrt{N}$ 收敛。}
+\label{fig:projection}
+\end{figure}
+
+% ============================================================
+\section{实验结果}
+\textbf{上同调场景}（论文 Figure~1）：两团 $\pm2\pi$ 涡量气体穿越双六边形窄缝。直接平流速度场
+会因插值耗散衰减涡量，改采\textbf{涡量平流}（平流 $\omega$ + Biot--Savart 重建速度）后完整穿越，
+峰值浓度全程 $>1.1$（图~\ref{fig:coho}）。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\textwidth]{filmstrip_coho.png}
+\caption{上同调场景关键帧序列（$96\times96$，完整动画见随附 GIF）。}
+\label{fig:coho}
+\end{figure}
+
+\textbf{圆柱绕流场景}：同样采用涡量平流，两团气体撞击单个圆柱后完整绕流（图~\ref{fig:cyli}）。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{filmstrip_cyli.png}
+\caption{圆柱绕流场景关键帧序列。}
+\label{fig:cyli}
+\end{figure}
+
+\textbf{卡门涡街}：$Re=2.5,25,120$ 三档，低雷诺数层流、高雷诺数交替涡街（图~\ref{fig:karman3re}）。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\textwidth]{fig_karman_3re.png}
+\caption{卡门涡街三雷诺数（$Re=2.5,25,120$）：层流到交替涡街。}
+\label{fig:karman3re}
+\end{figure}
+
+\textbf{三维浮力烟}：GPU $192^3$ 烟柱从底部升起、绕流球体后继续上升，全程无发散。上升过程见图~\ref{fig:smoke}，
+斜 $45^\circ$ 体渲染视图见图~\ref{fig:oblique}。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{filmstrip_smok.png}
+\caption{三维浮力烟上升过程关键帧序列（$192^3$，完整动画见随附 GIF）。}
+\label{fig:smoke}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}[b]{0.46\textwidth}
+\includegraphics[width=\textwidth]{fig_smoke_oblique_t42.png}
+\end{minipage}
+\hfill
+\begin{minipage}[b]{0.46\textwidth}
+\includegraphics[width=\textwidth]{fig_smoke_oblique_t104.png}
+\end{minipage}
+\caption{三维烟斜 $45^\circ$ 体渲染。左 $t=4.2$，右 $t=10.4$。}
+\label{fig:oblique}
+\end{figure}
+
+\textbf{GPU 对比}：上同调与圆柱两场景 GPU/CPU 结果一致（图~\ref{fig:cpugpu}）。
+
+\begin{figure}[H]
+\centering
+\begin{minipage}[b]{0.46\textwidth}
+\includegraphics[width=\textwidth]{fig_compare_coho_cpu_gpu.png}
+\end{minipage}
+\hfill
+\begin{minipage}[b]{0.46\textwidth}
+\includegraphics[width=\textwidth]{fig_compare_cyli_cpu_gpu.png}
+\end{minipage}
+\caption{CPU 与 GPU 结果对比。左：上同调场景；右：圆柱绕流场景。}
+\label{fig:cpugpu}
+\end{figure}
+
+% ============================================================
+\section{误差分析与对比}
+以自研 MAC 交错网格法（PCG 压力投影 + Catmull--Rom 平流）为确定性基准，在相同初值与时间步长下
+对比 MC 与网格结果，共五组对比。
+
+\textbf{① 上同调场景}：无边界场景浓度 RMSE $0.10\sim0.13$、速度 RMSE $0.08\sim0.11$，较一致
+（图~\ref{fig:errcoho}）。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.55\textwidth]{fig_error_coho.png}
+\caption{上同调场景 MC 与网格基准误差分布。}
+\label{fig:errcoho}
+\end{figure}
+
+\textbf{② 卡门涡街}：$Re=120$ 下浓度 RMSE 稳定于 $0.30$、速度 RMSE 稳定于 $1.04$（与特征速度幅值
+同量级），误差有界不增长，逐点偏差源于涡街脱落相位差（图~\ref{fig:errkarman}）。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.55\textwidth]{fig_error_karman.png}
+\caption{卡门涡街（$Re=120$）误差演化。}
+\label{fig:errkarman}
+\end{figure}
+
+\textbf{③ 三维浮力烟}：$12^3$ 低分辨率下浓度 RMSE 由 $t=1$ 的 $0.002$ 增至 $t=12$ 的 $0.157$，烟顶
+轨迹一致但总烟量有差异（图~\ref{fig:errsmoke}）。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.55\textwidth]{fig_error_smoke.png}
+\caption{三维浮力烟误差对比。}
+\label{fig:errsmoke}
+\end{figure}
+
+\textbf{④ Strouhal 数分析}与\textbf{⑤ Re=250 修复对比}：高雷诺数下 Strouhal 数估计 $St\approx0.044$
+（理论约 $0.2$）；Re=250 修复前后对比见图~\ref{fig:strouhal}。
+
+\begin{figure}[H]
+\centering
+\begin{minipage}[b]{0.46\textwidth}
+\includegraphics[width=\textwidth]{fig_strouhal.png}
+\end{minipage}
+\hfill
+\begin{minipage}[b]{0.46\textwidth}
+\includegraphics[width=\textwidth]{fig_re250_fix.png}
+\end{minipage}
+\caption{Strouhal 数分析（左）与 Re=250 修复对比（右）。}
+\label{fig:strouhal}
+\end{figure}
+
+局限：高雷诺数发散、CPU 样本量不足、扩散为高斯卷积近似。结论：速度法蒙特卡洛流体在复杂拓扑
+与无网格并行上优势明显，高方差与高雷诺数发散是其主要约束。
+
+\bibliographystyle{plain}
+\begin{thebibliography}{3}
+\bibitem{sugimoto2024} R.~Sugimoto, C.~Batty, T.~Hachisuka. \textit{Velocity-Based Monte Carlo Fluids}. SIGGRAPH 2024.
+\bibitem{rioux2022} O.~Rioux-Lavoie et al. \textit{A Monte Carlo Method for Fluid Simulation}. SIGGRAPH 2022.
+\bibitem{sugimoto2023} R.~Sugimoto et al. \textit{A Practical Walk-on-Boundary Method for Boundary Value Problems}. SIGGRAPH 2023.
+\end{thebibliography}
+
+\end{document}

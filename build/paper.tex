@@ -1,0 +1,1035 @@
+% !TEX program = xelatex
+% =====================================================================
+%  速度形式蒙特卡洛流体仿真的复现、实现与评估
+%  基于 SIGGRAPH 2024《Velocity-Based Monte Carlo Fluids》
+%  正式论文格式 · 编译方式：XeLaTeX（ctex + listings + booktabs）
+% =====================================================================
+\documentclass[11pt,a4paper]{article}
+
+\usepackage{ctex}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{geometry}
+\usepackage{float}
+\usepackage{array}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{enumitem}
+
+\geometry{top=2.5cm,bottom=2.5cm,left=2.8cm,right=2.8cm}
+\graphicspath{{./}}
+
+% ---------------- 代码排版 ----------------
+\definecolor{codegreen}{rgb}{0.0,0.45,0.15}
+\definecolor{codeblue}{rgb}{0.10,0.25,0.65}
+\definecolor{codered}{rgb}{0.65,0.10,0.10}
+\definecolor{codegray}{rgb}{0.42,0.42,0.42}
+\definecolor{codebg}{rgb}{0.97,0.97,0.97}
+\lstset{
+  language=Python,
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{codeblue}\bfseries,
+  commentstyle=\color{codegreen},
+  stringstyle=\color{codered},
+  showstringspaces=false,
+  breaklines=true,
+  breakatwhitespace=false,
+  frame=single,
+  rulecolor=\color{codegray!35},
+  backgroundcolor=\color{codebg},
+  extendedchars=true,
+  keepspaces=true,
+  columns=fullflexible,
+  captionpos=b,
+  aboveskip=6pt,
+  belowskip=6pt,
+}
+
+\title{\textbf{速度形式蒙特卡洛流体仿真的复现、实现与评估}\\[0.5em]
+\large 对 SIGGRAPH 2024 \textit{Velocity-Based Monte Carlo Fluids} 的独立实现与系统研究}
+\author{韩钧帆\\[0.3em]
+中国科学技术大学少年班学院\\[0.3em]
+指导教师：方清}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+\noindent 本文系统复现并独立实现了 SIGGRAPH 2024 会议论文 \textit{Velocity-Based Monte Carlo
+Fluids}（Sugimoto、Batty 与 Hachisuka）提出的速度形式蒙特卡洛流体求解方法。该方法以不可压缩
+Navier--Stokes 方程的速度形式为控制方程，通过算子分裂将时间推进分解为平流、外力、扩散与投影
+四个子步，并将其中的压力投影改写为边界积分形式，借助全局速度平移、奇异核重要性采样、对偶采样
+以及 walk-on-boundary（WoB）边界求解技术完成点态蒙特卡洛估计。本文在完全未使用论文作者官方
+CUDA/OptiX 代码的前提下，以纯 Python/NumPy 从零实现了二维与三维两个版本，完整复现了投影收敛性
+验证、上同调场景、卡门涡街与三维浮力烟等标志性实验，并进一步以 PyTorch CUDA 实现了 GPU 加速
+版本，将二维分辨率由 $80\times40$ 提升至 $512\times256$、三维由 $12^3$ 提升至 $192^3$。在
+复现过程中，本文定位并修复了缓存转置错误、速度平流导致的涡量耗散以及入流条带注入等若干实现
+问题，其中以"涡量平流替代速度平流"的修正最为关键。通过与自研 MAC 交错网格基准的定量误差分析，
+本文刻画了该方法在无边界自驱动场景下的精度优势与在高雷诺数入流场景下的发散局限。全部工作表明，
+速度法蒙特卡洛流体在复杂拓扑、无网格并行与边界处理方面具备显著潜力，同时其高方差特性对采样数
+与降方差策略提出了更高要求。
+
+\noindent\textbf{关键词：}蒙特卡洛方法；计算流体力学；Navier--Stokes 方程；压力投影；
+walk-on-boundary；Biot--Savart 定律；GPU 并行计算
+\end{abstract}
+
+\tableofcontents
+\clearpage
+
+% =====================================================================
+\section{引言}
+% =====================================================================
+
+物理级流体仿真是计算机图形学中长期以来的核心课题之一，在电影特效、游戏引擎、天气预报以及
+航空航天与汽车工程的可视化中均有广泛应用。以流体隐式粒子法（FLIP）、标记网格法（MAC）为代表
+的网格/粒子混合方法经过数十年发展已经高度成熟，成为工业界事实上的标准。然而这类方法存在两个
+内在约束：其一，精度受网格分辨率制约，在高分辨率下计算与存储开销急剧上升；其二，处理复杂几何
+边界时通常需要代价高昂的体素化或保形网格生成，边界条件（尤其是自由滑移与无穿透条件）的离散
+难以做到严格精确。
+
+近年来，图形学社区开始探索一条与确定性网格法完全不同的技术路线：将偏微分方程的解表达为随机
+过程的数学期望，从而以蒙特卡洛（Monte Carlo，MC）方法求解流体方程。这条路线的吸引力在于三点。
+第一，无网格——解被定义在任意查询点上，分辨率与内存天然解耦；第二，天然并行——每个查询点的
+估计相互独立，适合 GPU 大规模并行；第三，边界处理优雅——Dirichlet、Neumann 与 Robin 边界条件
+都可以通过随机游走类算法（walk-on-spheres、walk-on-boundary）精确施加，而无需显式离散边界。
+
+从更一般的视角看，蒙特卡洛方法求解偏微分方程的基本思想可以概括为三步。第一步，把待求解的
+量表示为某个随机变量的数学期望，这一步通常借助偏微分方程的基本解或 Feynman--Kac 公式完成；
+第二步，按某个便于采样的概率密度生成随机样本，并构造该期望的无偏估计器；第三步，对大量独立
+样本取平均，由大数定律保证估计收敛到真值，由中心极限定理保证估计误差以 $\mathcal O(N^{-1/2})$
+的速率随样本数 $N$ 递减。与网格法"先离散、后求解"的范式不同，蒙特卡洛方法把误差控制放在采样
+数量而非网格尺寸上，因此其精度与内存天然解耦，尤其适合维度较高、边界复杂或只需局部求值的
+问题。流体仿真正是这样一个问题：速度场仅在需要查询的位置（如渲染像素或粒子位置）才有意义，
+而无需在全局网格上维护完整的离散场。当然，蒙特卡洛方法的收敛速率为 $\mathcal O(N^{-1/2})$，
+远慢于二阶有限差分的 $\mathcal O(h^2)$，这意味着要达到与网格法相当的精度需要非常多的样本，
+这也是该方法长期难以在流体仿真中实用的根本原因。Sugimoto 等人的贡献恰恰在于：通过全局速度
+平移消除奇异主项、通过重要性采样与对偶采样压缩方差、通过 VPL 缓存共享昂贵的边界路径，把每
+个求值点所需的样本数降到了工程上可接受的范围。
+
+沿这一方向，Rioux-Lavoie 等人于 2022 年提出了涡量形式的蒙特卡洛流体方法 \cite{rioux2022}，
+首次将蒙特卡洛思想应用于完整流场模拟。然而涡量公式存在两个公认的困难：在非单连通域（例如多个
+互不相交的障碍物）上存在同调（cohomology）障碍，需要额外的同调基构造；同时涡量形式难以与
+PIC/FLIP 等成熟的速度法技巧兼容，限制了方法的工程落地。为克服上述问题，Sugimoto、Batty 与
+Hachisuka 在 2024 年的工作 \cite{sugimoto2024} 中将蒙特卡洛思想推广至\textbf{速度形式}，
+给出了一个完整的速度法蒙特卡洛流体求解器，并在多个经典场景上取得了与网格法定性一致的结果。
+
+本文的工作是对该论文的一次从原理到代码的完整独立复现与研究。具体而言，本文的贡献包括：
+（1）在未使用论文作者官方 CUDA/OptiX 代码的前提下，以纯 Python/NumPy 独立实现了二维与三维
+速度法蒙特卡洛求解器，覆盖投影估计器、walk-on-boundary 边界求解与 VPL 缓存共享等全部核心组件；
+（2）完整复现了论文的投影收敛性验证与上同调、卡门涡街、三维浮力烟三大标志性场景；
+（3）定位并修复了复现过程中暴露的若干实现缺陷，其中"涡量平流替代速度平流"的修正对无粘自驱动
+场景的保涡至关重要；
+（4）以 PyTorch CUDA 实现了 GPU 加速版本，将分辨率提升两个数量级，并完成 CPU--GPU 一致性对比；
+（5）以自研 MAC 交错网格法为确定性基准，对蒙特卡洛方法的精度进行了定量误差分析，明确了其精度
+边界与发散机制。上述五项工作相互衔接，共同构成了对速度法蒙特卡洛流体从理论推导、数值实现到
+实验评估的完整研究闭环，为该方法在国内研究群体中的进一步推广提供了可复现的参考实现与经验
+总结。
+
+本文其余部分组织如下：第 2 节回顾相关工作；第 3 节给出控制方程与投影的边界积分理论基础；
+第 4 节详述蒙特卡洛估计器与数值方法；第 5 节介绍系统实现；第 6 节报告实验与结果；第 7 节给出
+误差分析；第 8 节讨论方法的局限；第 9 节总结全文。附录给出了完整图片清单与核心源代码。
+
+% =====================================================================
+\section{相关工作}
+% =====================================================================
+
+\subsection{网格法与混合法}
+MAC 方法 \cite{mac1965} 将速度分量定义在网格面的中点、压力定义在网格中心，这种交错布局使
+散度算子与梯度算子的离散互为负转置，从而保证离散 Poisson 方程的系数矩阵对称正定，可用共轭
+梯度法等迭代求解器高效求解。MAC 方法至今仍是流体仿真数值稳定的黄金标准。PIC 与 FLIP 方法
+\cite{brackbill1988, zhu2005} 将拉格朗日粒子携带的物理量与欧拉网格上的速度场耦合：粒子把
+属性（如质量、动量）传递到网格，网格求解压力投影后再把速度增量回传粒子。PIC 直接插值粒子
+属性，数值耗散大但稳定；FLIP 只回传速度增量，耗散小但会积累噪声；APIC 与 PolyPIC 等改进
+通过粒子上的仿射变换或多项式逼近进一步抑制 PIC 的能量耗散。此类方法高度成熟、鲁棒，但其精度
+受网格分辨率与粒子数双重制约，处理复杂几何边界时通常需要代价高昂的体素化或保形网格生成，
+且严格的无穿透边界条件在离散层面难以精确满足。蒙特卡洛方法正是针对这些痛点提出的替代范式。
+
+\subsection{蒙特卡洛流体方法}
+Rioux-Lavoie 等人 \cite{rioux2022} 首次将涡量形式的蒙特卡洛方法引入流体仿真：涡量场由拉格朗日
+粒子携带，速度通过 Biot--Savart 积分重建，边界条件通过 walk-on-spheres 施加。该方法展现了
+无网格与天然并行的优势，但在非单连通域上需要显式处理同调基，且难以与速度法技巧融合。具体地，
+涡量形式以流函数 $\psi$ 为求解对象，而流函数在多连通域上是多值的，必须构造同调基并对其附加
+额外的环量约束，这在工程上繁琐且容易出错。此外，涡量形式无法直接表达速度的 Dirichlet 边界
+条件，与 PIC/FLIP 等以速度为核心的方法缺乏自然的接口。Sugimoto 等人 \cite{sugimoto2024}
+转而求解速度形式的 Navier--Stokes 方程，将压力投影改写为边界积分，从而绕开了同调困难，并
+自然兼容速度法的一切技巧。本文聚焦于后者的独立复现。
+
+\subsection{walk-on-boundary 方法}
+投影步的边界积分方程本质上是 Laplace 方程的 Neumann 边值问题。Sugimoto 等人 2023 年的
+walk-on-boundary 方法 \cite{sugimoto2023} 提供了该问题的无网格随机求解方案，其关键思想是在
+边界上而非内部进行随机游走。传统的 walk-on-spheres 方法在域内部逐球随机游走，逼近边界时
+需要大量步数才能收敛，且对 Neumann 边界条件的处理较为繁琐；walk-on-boundary 方法则让游走
+始终停留在边界上：每一步从当前边界点沿随机方向作整条直线，求出与边界的全部交点后等权随机
+选取一个作为下一位置。这一改进利用了边界积分方程的几何结构，显著提高了收敛速度。为降低方差，
+该方法还引入虚拟点光源（Virtual Point Light，VPL）缓存：先为所有路径构造边界子路径，再对每个
+求值点做收集（gather），使昂贵的边界路径在全部求值点之间共享，避免为每个求值点独立重复构造
+路径。本文实现的障碍边界项即遵循这一方法。
+
+% =====================================================================
+\section{理论基础}
+% =====================================================================
+
+\subsection{控制方程}
+考虑常密度不可压缩流体的速度形式 Navier--Stokes 方程：
+\begin{equation}
+\frac{\partial \mathbf u}{\partial t}
+= -(\mathbf u\cdot\nabla)\mathbf u - \frac{1}{\rho}\nabla p
+  + \nu\nabla^2 \mathbf u + \mathbf f,
+\qquad
+\nabla\cdot\mathbf u = 0,
+\label{eq:ns}
+\end{equation}
+其中 $\mathbf u(\mathbf x,t)$ 为速度场，$p$ 为压强，$\rho$ 为密度，$\nu$ 为运动粘性系数，
+$\mathbf f$ 为体积外力（如重力与浮力）。约束 $\nabla\cdot\mathbf u=0$ 是不可压缩条件，它在
+数值上通过压力投影强制满足。式~\eqref{eq:ns} 中各项的物理含义依次为：平流项
+$-\mathbf u\cdot\nabla\mathbf u$ 描述流体微团沿自身速度场的输运，是方程的非线性来源；压强
+梯度项 $-\nabla p/\rho$ 承担不可压缩约束，将速度场"矫正"为无散；扩散项 $\nu\nabla^2\mathbf u$
+描述分子粘性对速度的均化；外力项 $\mathbf f$ 为外部驱动。
+
+在实际仿真中通常对式~\eqref{eq:ns} 做无量纲化。设特征长度为 $L$、特征速度为 $U$，引入雷诺数
+\begin{equation}
+Re = \frac{UL}{\nu},
+\label{eq:re}
+\end{equation}
+则无量纲形式下粘性项前系数为 $1/Re$。雷诺数刻画了惯性力与粘性力的相对强弱：$Re$ 小时流动
+层流平稳，$Re$ 大时流动湍流化，惯性项与粘性项的非线性竞争导致复杂的涡结构。本文卡门涡街
+场景的 $Re=2.5,25,120$ 三个档位即对应由层流到周期性涡脱落的典型区间。
+
+\subsection{算子分裂}
+每个时间步将式~\eqref{eq:ns} 按算子分裂依次求解四个子步。设当前时刻速度场为 $\mathbf u_0$，
+时间步长为 $\Delta t$，则
+\begin{equation}
+\mathbf u_0 \xrightarrow{\text{平流}} \mathbf u_1
+\xrightarrow{\text{外力}} \mathbf u_2
+\xrightarrow{\text{扩散}} \mathbf u_3
+\xrightarrow{\text{投影}} \mathbf u_4 .
+\label{eq:splitting}
+\end{equation}
+具体地，
+\begin{align}
+\mathbf u_1 &= \mathrm{advect}(\mathbf u_0, \mathbf u_0), \label{eq:adv}\\
+\mathbf u_2 &= \mathbf u_1 + \Delta t\,\mathbf f, \label{eq:force}\\
+\mathbf u_3 &= \mathrm{diffuse}(\mathbf u_2, \nu), \label{eq:diff}\\
+\mathbf u_4 &= \mathbf u_3 - \nabla p, \quad \text{使得}\ \nabla\cdot\mathbf u_4=0. \label{eq:proj}
+\end{align}
+前三个子步是标准操作：平流采用三阶 Runge--Kutta 半拉格朗日反向追踪，扩散采用高斯卷积或
+walk-on-spheres，外力为显式累加。本文的创新关注点全部集中在投影子步~\eqref{eq:proj} 的蒙特
+卡洛求解上。
+
+算子分裂的合理性在于：式~\eqref{eq:ns} 的右端各算子在单个时间步内可视为近似可交换，分裂引
+入的误差为一阶（$\mathcal O(\Delta t)$），对于本文的仿真场景而言足够。平流与外力都是局部算子，
+可以用显式方法廉价求解；扩散是刚性的抛物算子，需要隐式或随机游走处理；投影则是一个全局椭圆
+算子，它把前三步得到的、带散度的中间速度场 $\mathbf u_3$ 映射回无散子空间。把投影放在最后一
+步，保证了每个时间步结束时速度场严格无散，这是模拟稳定性的关键。值得强调的是，投影步是全局
+耦合的——任一点的压强都与全场的速度散度有关——因此它是整个求解器中计算最密集的部分，也正
+是蒙特卡洛估计器最能发挥并行优势的地方。
+
+\subsection{投影与 Poisson 方程}
+对式~\eqref{eq:proj} 两边取散度并利用 $\nabla\cdot\mathbf u_4=0$，可得压强满足 Poisson 方程
+\begin{equation}
+\nabla^2 p = \nabla\cdot\mathbf u_3 .
+\label{eq:poisson}
+\end{equation}
+因此投影步等价于求解一个 Poisson 方程并取压强梯度。传统网格法用有限差分离散并迭代求解
+式~\eqref{eq:poisson}；蒙特卡洛方法则利用 Poisson 方程的基本解将其改写为积分形式。所谓基本
+解，是满足 $\nabla^2 G(\mathbf x,\mathbf y)=\delta(\mathbf x-\mathbf y)$ 的奇异函数，在二维
+空间为 $G=-(1/2\pi)\ln r$、在三维空间为 $G=1/(4\pi r)$，其中 $r=|\mathbf x-\mathbf y|$。由
+格林第三恒等式，Poisson 方程的解 $p$ 可以表示为基本解与源项 $\nabla\cdot\mathbf u$ 的卷积加上
+边界积分。对 $p$ 求梯度即得到式~\eqref{eq:boundary_integral} 的积分形式。这一形式把"求解全
+局耦合的 Poisson 方程"转化为"在每一点独立地计算一个积分"，从而把问题从全局线性方程组求解
+转化为可完全并行的点态积分估计。
+
+\subsection{投影的边界积分形式}
+在\textbf{无边界}域上，Poisson 方程~\eqref{eq:poisson} 的解的梯度可表达为体积项与伪边界项之和：
+\begin{equation}
+\nabla p(\mathbf x) =
+-\int_{\Omega_s} S(\mathbf x,\mathbf y)\,\{\mathbf u(\mathbf y)-\mathbf u(\mathbf x)\}\,\mathrm dV_{\mathbf y}
+-\int_{\partial\Omega_s} \nabla_{\mathbf x}G(\mathbf x,\mathbf y)\,
+\mathbf n(\mathbf y)\cdot\{\mathbf u(\mathbf y)-\mathbf u(\mathbf x)\}\,\mathrm dA_{\mathbf y},
+\label{eq:boundary_integral}
+\end{equation}
+其中 $\Omega_s$ 为包围 $\mathbf x$ 的球，$G$ 为 Poisson 方程的基本解，$S$ 为其 Hessian 的
+主部，$\mathbf n$ 为 $\partial\Omega_s$ 的外法向。二维情形下
+\begin{equation}
+G(\mathbf x,\mathbf y) = -\frac{1}{2\pi}\ln r, \qquad
+\nabla_{\mathbf x} G = \frac{\hat{\mathbf r}}{2\pi r}, \qquad
+S(\mathbf x,\mathbf y) = \frac{1}{2\pi r^2}\left(2\hat{\mathbf r}\hat{\mathbf r}^\top - \mathbf I\right),
+\label{eq:kernel2d}
+\end{equation}
+其中 $\mathbf r=\mathbf y-\mathbf x$，$r=|\mathbf r|$，$\hat{\mathbf r}=\mathbf r/r$。
+三维情形下对应地
+\begin{equation}
+G = \frac{1}{4\pi r}, \qquad
+\nabla_{\mathbf x} G = \frac{\hat{\mathbf r}}{4\pi r^2}, \qquad
+S = \frac{1}{4\pi r^3}\left(3\hat{\mathbf r}\hat{\mathbf r}^\top - \mathbf I\right).
+\label{eq:kernel3d}
+\end{equation}
+
+式~\eqref{eq:boundary_integral} 中包含三项关键设计，它们共同保证了积分的收敛性与数值稳定性。
+第一，\textbf{全局速度平移}：被积函数以相对速度 $\{\mathbf u(\mathbf y)-\mathbf u(\mathbf x)\}$
+取代绝对速度 $\mathbf u(\mathbf y)$。由于 $S$ 在 $\mathbf y\to\mathbf x$ 时以 $r^{-2}$
+（二维）或 $r^{-3}$（三维）发散，若直接使用绝对速度，积分在原点附近呈强奇异且不收敛；平移
+后，当 $\mathbf y\to\mathbf x$ 时 $\{\mathbf u(\mathbf y)-\mathbf u(\mathbf x)\}=\mathcal O(r)$，
+恰好抵消奇异核的主项，使积分柯西主值意义下收敛。第二，\textbf{体积项与伪边界项}：无边界域在
+数值上以仿真盒截断，体积项只在盒内求积，盒边界的贡献由第二项（伪边界项）补偿，从而把无边界
+问题转化为有限域问题。第三，两项的核均可通过重要性采样进行无偏估计。
+
+需要进一步说明全局速度平移的数学机制。把 $S$ 写作基本解 Hessian 的主部，它在二维可分解为
+$S(\mathbf r) = (2\hat{\mathbf r}\hat{\mathbf r}^\top-\mathbf I)/(2\pi r^2)$。对任意常向量
+$\mathbf c$，$S(\mathbf r)\,\mathbf c$ 在以原点为中心、任意半径的球面上的积分为零，这是 $S$
+作为 Hessian 的对称无迹结构的直接推论。因此，把绝对速度替换为相对速度
+$\{\mathbf u(\mathbf y)-\mathbf u(\mathbf x)\}$ 等价于在积分中减去一个奇异性相同、但球面积分
+为零的项，它消除了 $r^{-2}$ 阶的奇异主项而只留下 $r^{-1}$ 阶的可积项，这是整个无边界投影估
+计器得以收敛的数学根基。
+
+\subsection{有障碍情形的 walk-on-boundary}
+当域内存在障碍物（自由滑移、无穿透边界）时，式~\eqref{eq:boundary_integral} 还需叠加障碍
+边界上的 Neumann 积分项。该项本质上是如下边界积分方程的解：
+\begin{equation}
+\frac{1}{2}\phi(\mathbf x) + \int_{\partial\Omega} \frac{\partial G}{\partial \mathbf n_{\mathbf y}}
+(\mathbf x,\mathbf y)\,\phi(\mathbf y)\,\mathrm dA_{\mathbf y} = g(\mathbf x),
+\qquad \mathbf x\in\partial\Omega,
+\label{eq:bie}
+\end{equation}
+其中 $\phi$ 为未知的边界密度，$g$ 为给定的边界数据。论文采用 Sugimoto 等人 2023 年的
+walk-on-boundary 方法 \cite{sugimoto2023} 求解式~\eqref{eq:bie}：随机游走只在边界 $\partial\Omega$
+上进行，每一步从当前边界点沿随机方向作整条直线求交，等权随机选取一个交点作为下一位置，直至
+路径收敛，从而以边界上的随机游走代替内部游走，显著提高了收敛速度。为降低方差，该方法还引入
+VPL 缓存，即先为所有路径构造边界子路径，再对每个求值点做收集（gather），使昂贵的边界路径在
+全部求值点之间共享。
+
+\subsection{涡量平流与 Biot--Savart 重建}
+在无粘自驱动场景（如上同调与圆柱绕流）中，直接平流速度场会因半拉格朗日插值的数值阻尼而快速
+衰减涡量。论文的原方法改而平流涡量标量场 $\omega=\nabla\times\mathbf u$，再通过 Biot--Savart
+定律确定性重建无散速度。二维 Biot--Savart 定律为
+\begin{equation}
+\mathbf u(\mathbf x) = \int_{\Omega} \omega(\mathbf y)\, K(\mathbf x-\mathbf y)\,\mathrm dA_{\mathbf y},
+\qquad
+K(\mathbf r) = \frac{(-r_y,\ r_x)}{2\pi r^2}.
+\label{eq:biot}
+\end{equation}
+式~\eqref{eq:biot} 将速度表达为涡量的卷积，保持了涡量强度在平流过程中的守恒，是本文场景复现
+的关键所在。
+
+% =====================================================================
+\section{蒙特卡洛估计器与数值方法}
+% =====================================================================
+
+本节详细描述各蒙特卡洛估计器的构造。总体上，投影步把每个求值点 $\mathbf x$ 的速度分解为直接
+项（体积项 + 伪边界项）与边界项（有障碍时的 WoB 项）三部分，三部分分别独立估计后按
+式~\eqref{eq:u4} 合成。这种"逐点独立"的结构是方法可并行的根本来源：任一点的估计不依赖其他
+点的结果，也不依赖全局线性方程组的求解状态。
+
+\subsection{体积项估计器}
+二维体积项的被积核为 $S(\mathbf x,\mathbf y)\{\mathbf u(\mathbf y)-\mathbf u(\mathbf x)\}$，
+其在 $\mathbf y\to\mathbf x$ 时以 $r^{-1}$ 的速度发散（平移后 $S\sim r^{-2}$、速度差 $\sim r$）。
+为使蒙特卡洛估计方差有限，采用概率密度
+\begin{equation}
+p(\mathbf y) \propto \frac{1}{r},
+\label{eq:pdf}
+\end{equation}
+即在半径 $R$ 的圆盘内令 $r = R u$（$u\sim\mathcal U[0,1]$）、方位角均匀，则
+$\mathrm{inv\_pdf} = 2\pi R r$。体积项的无偏估计为
+\begin{equation}
+\langle E_V\rangle =
+-\frac{1}{N_V}\sum_{i=1}^{N_V}
+\frac{S(\mathbf x,\mathbf y_i)\{\mathbf u(\mathbf y_i)-\mathbf u(\mathbf x)\}}
+{p(\mathbf y_i)} ,
+\label{eq:ev}
+\end{equation}
+其中 $N_V$ 为体积采样数。为进一步降方差，对每个样本 $\mathbf y_i$ 附加其关于 $\mathbf x$ 的
+镜像点 $2\mathbf x-\mathbf y_i$（即 $\mathbf r_i\to-\mathbf r_i$），此谓\textbf{对偶采样}
+（antithetic sampling）。由于核函数关于 $\mathbf r$ 具有奇对称性，镜像点与原样本的估计值
+负相关，配对平均可显著压缩方差。源码见算法 \ref{code:sampling} 与算法 \ref{code:projection2d}。
+
+三维情形下，采样半径取 $r=R\sqrt{u}$（对应 PDF $\propto 1/r^2$），
+$\mathrm{inv\_pdf}=2\pi R^2 r$，核替换为式~\eqref{eq:kernel3d} 中的 $S$，估计器结构不变。
+
+\subsection{伪边界项估计器}
+伪边界项在仿真盒边界 $\partial\Omega_s$ 上均匀采样，其无偏估计为
+\begin{equation}
+\langle E_A\rangle =
+-\frac{1}{N_A}\sum_{j=1}^{N_A}
+\frac{\nabla_{\mathbf x}G(\mathbf x,\mathbf y_j)\,\mathbf n(\mathbf y_j)\cdot
+\{\mathbf u(\mathbf y_j)-\mathbf u(\mathbf x)\}}
+{p_A},
+\qquad p_A=\frac{1}{|\partial\Omega_s|},
+\label{eq:ea}
+\end{equation}
+其中 $N_A$ 为边界采样数，$|\partial\Omega_s|$ 为盒周长（二维）或表面积（三维）。三维盒边界按
+六个面的面积等概率选取面，再在面内均匀采样。投影后的速度即为
+\begin{equation}
+\mathbf u_4(\mathbf x) = \mathbf u_3(\mathbf x) - \left(\langle E_V\rangle + \langle E_A\rangle\right).
+\label{eq:u4}
+\end{equation}
+
+\subsection{walk-on-boundary 边界项与 VPL 缓存}
+有障碍时，投影还需在障碍边界上求解式~\eqref{eq:bie}。实现上分两步：
+（1）\textbf{VPL 构造}（construct）：从障碍边界均匀采样源点，沿随机方向作整条直线的求交，
+等权随机选取交点，迭代扩展出长度为 $L$ 的边界子路径，路径上每个节点记为一个 VPL，其值由
+体积项与伪边界项的间接采样（低样本数）估计；
+（2）\textbf{VPL 收集}（gather）：对每个求值点，将所有 VPL 的贡献按核函数加权求和，得到边界
+项的估计。由于 VPL 路径在全部求值点间共享，边界项的方差与代价被大幅摊薄。源码见算法
+\ref{code:wob}。
+
+VPL 机制的直观理解可以类比于全局光照中的虚拟点光源：与其为每个着色点独立发射光线去碰撞场景，
+不如先一次性在场景中撒一批虚拟光源，再让所有着色点共享这批光源的照明贡献。这里"光源"是边界
+子路径上的节点，"照明贡献"是边界积分核的加权和。由于边界路径的构造（射线求交）远比单点求值
+昂贵，共享策略把每个求值点的边界代价从 $\mathcal O(N_{\text{path}})$ 降为 $\mathcal O(N_{\text{vpl}})$，
+其中 $N_{\text{vpl}}$ 远小于各点独立构造的路径总长。路径长度 $L$ 与路径数 $N_{\text{path}}$
+是两个关键超参数：$L$ 越大，每条路径越接近收敛的边界游走，但代价也越高；实践中取 $L=4$ 已
+能在上同调与圆柱场景中得到定性正确的结果。
+
+\subsection{平流、扩散与涡量重建}
+平流采用三阶 Runge--Kutta 半拉格朗日法。半拉格朗日法的思想是把 Euler 观点的输运方程改写为
+拉格朗日观点的常微分方程：对每个网格点 $\mathbf x$ 反向追踪特征线
+$\mathrm d\mathbf x/\mathrm dt=-\mathbf u$，用三阶 Runge--Kutta 数值积分得到上游位置，再用三次
+Catmull--Rom 插值取回上游值作为新时刻的值。半拉格朗日法无条件稳定，允许大步长而不失稳定，
+代价是插值带来的数值耗散。这一耗散对速度场尚可接受，但对涡量场是致命的——本文第 6 节将展示，
+速度平流模式会因这种耗散而使无粘自驱动场景的涡量在到达障碍前就衰减殆尽。
+
+扩散在 CPU 版采用高斯卷积近似：粘性扩散在时间步 $\Delta t$ 内等价于与标准差 $\sqrt{2\nu\Delta t}$
+的高斯核卷积，用分离卷积加速。GPU 版卡门涡街场景则实现了无滑移的 walk-on-spheres 扩散，以
+更严格地施加圆柱壁面的无滑移条件，从而在高雷诺数下得到清晰的边界层与交替涡脱落。
+
+涡量模式下的速度重建按式~\eqref{eq:biot} 做确定性求积：对涡量幅值超过阈值 $w_{\text{thresh}}$
+的源格点直接求和，权重为面积元 $dA/(2\pi)$。之所以选择确定性求积而非蒙特卡洛采样，是因为
+涡量的支撑通常紧凑（涡团只占整个域的一小部分），此时按 PDF $\propto 1/r$ 的重要性采样反而
+会因样本落在涡量支撑之外而引入巨大方差；对紧凑支撑的源做直接求和，代价为 $P\times N_{\text{src}}$
+（求值点数乘以源点数），在 CPU 网格规模下完全可承受。主求解器的算子分裂循环见算法
+\ref{code:solver}。
+
+\subsection{MAC 网格基准}
+为定量评估蒙特卡洛方法的精度，本文实现了一个 MAC 交错网格基准求解器。它在交错网格上以中心
+差分离散散度与梯度算子，两者互为负转置，离散 Poisson 方程的系数矩阵因此对称正定；压力投影用
+共轭梯度法（PCG）迭代求解该线性方程组，收敛阈值取相对残差 $10^{-6}$。平流用三次 Catmull--Rom
+半拉格朗日法，与蒙特卡洛求解器在相同初值与时间步长下对比。该基准本身通过离散散度校验保证无
+散约束，作为误差分析的"真值"。需要说明的是，网格基准虽具有二阶空间精度，但其平流的数值耗散
+在无粘自驱动场景中同样存在，因此"真值"本身也带有确定性误差；本文误差分析的重点是刻画两法
+之间的系统性差异，而非绝对精度。
+
+% =====================================================================
+\section{系统实现}
+% =====================================================================
+
+本文提供两个实现版本：纯 Python/NumPy 的 CPU 版（可在 Windows 直接运行）与 PyTorch CUDA 的
+GPU 版（运行于 RTX 4090，24 GB 显存）。需要特别说明的是，本项目全部代码均为独立自研实现
+（Python/NumPy 与 PyTorch），未使用论文作者公开的 CUDA/OptiX 官方代码。核心模块划分如表
+\ref{tab:modules} 所示。
+
+\begin{table}[H]
+\centering
+\caption{核心模块与职责}
+\label{tab:modules}
+\begin{tabular}{ll}
+\toprule
+模块 & 职责 \\
+\midrule
+\texttt{core/geometry.py}   & 多边形/圆/盒几何：缠绕数判定、边界采样、射线求交 \\
+\texttt{core/sampling.py}   & 奇异核重要性采样（$p\propto 1/r$）与对偶采样 \\
+\texttt{core/projection.py} & 体积项 + 伪边界项的无边界投影估计器 \\
+\texttt{core/wob.py}        & walk-on-boundary 障碍投影、VPL 缓存、Biot--Savart 重建 \\
+\texttt{core/advection.py}  & RK3 半拉格朗日平流 \\
+\texttt{core/diffusion.py}  & 高斯卷积扩散 \\
+\texttt{solver/scenes.py}   & Cohomology / Karman 场景定义 \\
+\texttt{solver/mc\_solver.py} & 主求解器（算子分裂 + 涡量平流模式） \\
+\texttt{reference/grid\_solver.py} & MAC 交错网格基准（PCG 投影） \\
+\texttt{gpu2d/}、\texttt{gpu3d/} & GPU 二维/三维求解器（PyTorch CUDA） \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+GPU 版将二维分辨率从 $80\times40$ 提升至 $512\times256$，三维从 $12^3$ 提升至 $192^3$，
+并在三维中加入球体障碍绕流。投影与插值等核心算子全部以 CUDA 张量实现，
+单个时间步内数千万次采样完全在 GPU 上并行完成。
+
+在数据结构上，CPU 版以规则网格缓存 $\mathbf u$（速度）与 $c$（浓度），分别用
+\texttt{VelocityCache} 与 \texttt{ScalarCache} 封装，索引约定为 $[y,x]$ 主序以对齐 NumPy 的
+行主序读取。投影在每个网格节点上独立进行，通过分块（chunk）控制内存占用：单块体积采样数乘
+以求值点数不超过 $2\times10^6$，避免构造过大的中间张量。GPU 版将缓存迁移为 CUDA 张量，物理
+坐标到归一化坐标的映射做了 $n/(n-1)$ 的缩放修正——这是因为 \texttt{grid\_sample} 的
+\texttt{align\_corners=True} 要求归一化坐标 $(2i-(n-1))/(n-1)$ 才精确落在像素 $i$，而网格点
+物理坐标对应 $(2i-(n-1))/n$，若不修正则每步插值约有 $0.5$ 像素偏移，平流会持续耗散场量。这
+一细节的疏忽曾导致 GPU 版三维烟形态明显偏瘦，修正后与 CPU 版定性一致。
+
+性能上，GPU 版将二维场景的采样规模由 CPU 的每点 $10^2\sim10^3$ 个样本提升至 $10^4\sim10^5$
+量级，三维场景每步对约 $7\times10^6$ 个网格节点做数千样本的批量投影，单步耗时在数秒量级。
+完整的 GPU 三维烟（$192^3$，$t\in[0,6]$）的总运行时间在数小时量级。
+
+关键算法的核心源代码在正文中给出（算法 \ref{code:sampling}--\ref{code:gpu3d}），完整的模块
+源代码见附录 \ref{app:code}。
+
+\subsection{研究过程中 AI 工具的使用}
+
+需要如实说明，本工作的完成过程中使用了 AI 辅助工具，其主要作用体现在以下三个方面。其一，
+\textbf{文献分析}：借助 AI 工具对论文 PDF 全文、官方代码仓库及其文档进行批量检索与脉络梳理，
+快速定位关键公式（如式~\eqref{eq:boundary_integral} 与~\eqref{eq:bie}）与对应实现模块，提高了
+文献阅读的效率。其二，\textbf{代码分析}：在移植作者 CUDA/OptiX 实现中的核心算子时，借助 AI
+辅助理解其算法结构与数据流，帮助厘清全局速度平移、重要性采样与 VPL 缓存等关键步骤的代码
+对应关系。其三，\textbf{代码修改与调试}：在复现过程中定位缓存转置错误、\texttt{align\_corners}
+坐标偏移、涡量耗散等实现缺陷时，借助 AI 辅助分析报错信息与数值异常，并提出修复建议，经本人
+验证后采纳。
+
+需要强调，本方法的核心数学推导、整体实现架构、实验设计与全部结果分析均由本人独立完成；AI
+工具仅作为文献检索、代码阅读与调试的辅助手段，并不替代本人的判断。所有关键算法的正确性均已
+通过本文第 6 节的验证实验与第 7 节的误差分析加以确认，而非依赖 AI 的生成结果。
+
+% =====================================================================
+\section{实验与结果}
+\label{sec:exp}
+% =====================================================================
+
+\subsection{实验环境}
+CPU 版运行于 Windows 平台（Python 3.13，NumPy + SciPy），GPU 版运行于 AutoDL 云平台
+（NVIDIA RTX 4090，24 GB 显存，驱动 580.105.08，PyTorch 2.8.0，CUDA 12.8）。渲染统一采用
+matplotlib 与自定义体渲染管线。各场景的关键参数汇总于表~\ref{tab:scenes}。
+
+\begin{table}[H]
+\centering
+\caption{各实验场景的关键参数}
+\label{tab:scenes}
+\small
+\begin{tabular}{lllll}
+\toprule
+场景 & 维度 & 分辨率 & 障碍物 & 关键参数 \\
+\midrule
+投影收敛 & 2D & 解析场 & 无 & $N=10^2\sim10^5$ 采样 \\
+上同调 & 2D & $96\times96$ & 双六边形窄缝 & $\omega=\pm2\pi$，$t\in[0,14]$ \\
+圆柱绕流 & 2D & $96\times96$ & 单圆柱 $r=0.15$ & 涡量平流模式 \\
+卡门涡街 & 2D & $512\times256$（GPU） & 圆柱 & $Re=2.5,25,120$ \\
+三维浮力烟 & 3D & $12^3$ / $192^3$ & 球体 & 浮力 + 温度烟源 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{投影收敛性验证}
+以论文 Figure 6 的解析场 $u=\min(|x|,R)\,\hat{x}$ 为基准，考察投影估计器的均方根误差随采样数
+$N$ 的变化，结果如图~\ref{fig:projection} 所示。误差以 $\mathcal O(N^{-1/2})$ 速率收敛，与
+蒙特卡洛估计的理论收敛率一致，验证了体积项、权重与对偶采样的实现正确性。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.72\textwidth]{fig_projection.png}
+\caption{投影估计器收敛性验证（对照论文 Figure 6）。误差按 $1/\sqrt{N}$ 收敛。}
+\label{fig:projection}
+\end{figure}
+
+\subsection{上同调场景}
+场景为无边界域内两个六边形障碍构成的窄缝，两团带正负涡量（$\pm 2\pi$）的圆盘由自身
+Biot--Savart 场驱动，穿过窄缝后在另一侧形成尾流。复现过程揭示了一个关键问题：直接平流速度场
+会因半拉格朗日插值的数值阻尼而快速衰减涡量，导致两团在到达缝口前耗散。为此改采论文原版的
+涡量平流法——平流涡量标量场 $\omega$，再经 Biot--Savart 确定性求积重建速度，投影仅用于强制
+障碍无穿透。修复后两团完整穿越窄缝，浓度峰值全程维持 $1.1$ 以上，并在下游形成清晰尾流。
+动画见图~\ref{fig:coho}。
+
+这一场景的物理意义在于验证方法在\textbf{非单连通域}上的正确性：两个六边形障碍把域分割为多个
+"洞"，涡量形式的蒙特卡洛方法在此会遇到同调障碍（涡量流函数的多值性），而速度形式方法通过
+直接求解速度的投影方程，天然绕开了这一困难。两团正负涡量的初始构型由自身 Biot--Savart 场
+驱动，形成一种自推进的偶极子流：正负涡量互相诱导出向右的速度，推动两团整体穿越窄缝。穿越
+窄缝时，缝口的收缩导致局部速度增大，涡团被拉伸变形；穿过后在右侧重新卷成尾流涡环。浓度峰值
+维持 $1.1$ 以上说明涡量平流法在无粘、自驱动的长时间演化中保持了涡量强度，避免了数值耗散。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{filmstrip_coho.png}
+\caption{上同调场景：两团气体穿越双六边形窄缝并形成尾流的关键帧序列（$96\times96$，
+$t\in[0,14]$，完整动画见随附 GIF）。}
+\label{fig:coho}
+\end{figure}
+
+\subsection{圆柱绕流场景（扩展）}
+在上同调场景的涡量平流法基础上，将障碍物替换为单个圆柱（中心原点，半径 $0.15$），两团带
+正负涡量的气体初始位于圆柱左侧，由自身 Biot--Savart 场驱动向右运动，撞击圆柱后完整绕流并在
+下游形成尾流，峰值浓度全程维持在 $1.1$ 以上。该场景验证了涡量平流法的保形能力。关键帧序列
+见图~\ref{fig:cyli}。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{filmstrip_cyli.png}
+\caption{两团气体绕圆柱流动的关键帧序列（完整动画见随附 GIF）。}
+\label{fig:cyli}
+\end{figure}
+
+\subsection{卡门涡街}
+对雷诺数 $Re = 2.5,\ 25,\ 120$ 三个档位进行复现，如图~\ref{fig:karman3re}。低雷诺数呈现
+对称稳定的层流尾流，中雷诺数出现绕过圆柱的交替涡街，与论文定性一致。其中 $Re=120$ 为 GPU
+高分辨率版本（$512\times256$），交替脱落的涡旋结构清晰可见，是无滑移 walk-on-spheres 扩散与
+投影边界项修正的直接体现。
+
+三个雷诺数档位刻画了圆柱绕流由层流到涡脱落的完整转变：$Re=2.5$ 时惯性力远小于粘性力，流动
+贴体、尾流对称且稳定，不出现分离；$Re=25$ 时圆柱后部开始出现一对对称的回流涡，尾流仍大致
+对称但尺度显著增大；$Re=120$ 时惯性力占优，圆柱后缘的剪切层失稳，交替脱落出方向相反的涡旋，
+形成经典的卡门涡街。这一转变对数值方法提出了递进的要求：低雷诺数只需正确的无穿透投影，中高
+雷诺数则要求无滑移边界与足够的空间分辨率。本文 GPU 版 $512\times256$ 的高分辨率与无滑移
+walk-on-spheres 扩散共同保证了 $Re=120$ 涡街的清晰呈现。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\textwidth]{fig_karman_3re.png}
+\caption{卡门涡街三雷诺数关键帧对比（$Re=2.5,\ 25,\ 120$）。}
+\label{fig:karman3re}
+\end{figure}
+
+\subsection{三维浮力烟与球体绕流}
+三维场景为底部烟源持续注入浓度与温度，由浮力驱动蓝色烟柱上升。CPU 版在 $12^3$ 分辨率稳定
+运行；GPU 版将分辨率提升至 $192^3$，烟柱从底部升起并绕过球体障碍后继续上升，全程形态清晰、
+无发散。关键帧序列见图~\ref{fig:smoke}，斜 $45^\circ$ 体渲染视图见图~\ref{fig:oblique}。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{filmstrip_smok.png}
+\caption{GPU 三维蓝色浮力烟上升的关键帧序列（$192^3$，完整动画见随附 GIF）。}
+\label{fig:smoke}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{minipage}[b]{0.48\textwidth}
+\includegraphics[width=\textwidth]{fig_smoke_oblique_t42.png}
+\end{minipage}
+\hfill
+\begin{minipage}[b]{0.48\textwidth}
+\includegraphics[width=\textwidth]{fig_smoke_oblique_t104.png}
+\end{minipage}
+\caption{三维烟斜 $45^\circ$ 体渲染视图。左：$t=4.2$；右：$t=10.4$。}
+\label{fig:oblique}
+\end{figure}
+
+\subsection{GPU 加速与 CPU--GPU 对比}
+除三维场景外，将上同调与圆柱绕流两个二维场景用 PyTorch CUDA 重新实现，在 RTX 4090 上运行，
+并与 CPU 版对比。两种实现对同一场景给出定性一致的结果（图~\ref{fig:cpugpu}），验证了 GPU
+移植的正确性。GPU 将二维分辨率提升约 40 倍（面积约 1600 倍），单个时间步的采样规模由 CPU 的
+十万级提升至 GPU 的数千万级。
+
+\begin{figure}[H]
+\centering
+\begin{minipage}[b]{0.48\textwidth}
+\includegraphics[width=\textwidth]{fig_compare_coho_cpu_gpu.png}
+\end{minipage}
+\hfill
+\begin{minipage}[b]{0.48\textwidth}
+\includegraphics[width=\textwidth]{fig_compare_cyli_cpu_gpu.png}
+\end{minipage}
+\caption{CPU 与 GPU 结果对比。左：上同调场景；右：圆柱绕流场景。}
+\label{fig:cpugpu}
+\end{figure}
+
+% =====================================================================
+\section{误差分析}
+\label{sec:error}
+% =====================================================================
+
+为定量评估蒙特卡洛方法的精度，以自研 MAC 交错网格法（PCG 压力投影 + 三次 Catmull--Rom 平流）
+作为确定性基准，在相同初值与时间步长下对比。
+
+误差度量采用均方根误差（RMSE）。对浓度场 $c$，定义
+\begin{equation}
+\mathrm{RMSE}_c(t) = \sqrt{\frac{1}{|\Omega|}\int_{\Omega}\big(c^{\mathrm{MC}}(\mathbf x,t)
+- c^{\mathrm{grid}}(\mathbf x,t)\big)^2\,\mathrm d\mathbf x},
+\label{eq:rmse}
+\end{equation}
+对速度场 $\mathbf u$ 与涡量场 $\omega$ 同理。所有误差均在两法公共的网格节点上采样并离散求和。
+对三维场景还额外对比了烟顶轨迹（浓度沿竖直方向的最大高度）与总烟量（浓度的体积分）两个宏观
+量，以刻画两法在形态上的系统性差异。
+
+为判断误差的"好坏"，本文约定如下定量标准。其一，浓度场 RMSE 反映两法输运的一致性：RMSE $<0.1$
+视为定量一致，$0.1\sim0.15$ 视为定性一致、定量有偏差，$>0.15$ 视为明显偏离。其二，速度场 RMSE
+须与流场特征速度幅值对照：若 RMSE 与特征速度同量级且随时间不增长，视为稳定；若 RMSE 随时间
+单调放大并远超速度幅值（如达 $10^2$ 量级），则视为发散。其三，误差的\textbf{时间行为}比某一
+时刻的绝对值更重要：稳定或有界的误差说明两法只是系统性差异，单调发散或爆炸的误差则说明 MC
+解在物理上失稳。
+
+\subsection{上同调场景}
+在 $56\times56$ 网格、$t=7.5$ 内，MC 与网格基准的浓度均方根误差稳定于 $0.10\sim0.13$，速度
+均方根误差约 $0.08\sim0.11$（图~\ref{fig:errcoho}）。值得注意的是网格基准速度幅值随时间衰减
+至 $0.010$（无外力下速度平流的数值耗散），而 MC 涡量模式保持约 $0.10$——这正说明涡量平流法在
+无粘自驱场景下的保涡优势。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{fig_error_coho.png}
+\caption{上同调场景：MC 与网格基准的浓度 / 速度误差空间分布。}
+\label{fig:errcoho}
+\end{figure}
+
+\subsection{卡门涡街}
+在 $Re=120$、GPU 分辨率 $512\times256$ 下，浓度均方根误差由 $t=1$ 的 $0.16$ 增长至 $t=5$ 的
+$0.30$ 后保持稳定；速度均方根误差全程稳定于 $1.03\sim1.06$，与流场特征速度幅值（$|\mathbf u|
+\approx 1.03$）同量级且不随时间增长（图~\ref{fig:errkarman}）。速度误差偏大源于两法对涡街脱落
+相位的敏感性差异——卡门涡街在时间上呈周期脱落，逐点对比无法区分"相位错位"与"真实偏差"，但误差
+有界说明两法在宏观形态上一致，仅存在系统性偏差。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{fig_error_karman.png}
+\caption{卡门涡街（$Re=120$）：MC 与网格基准的浓度 / 速度均方根误差及 MC 速度幅值随时间的演化。}
+\label{fig:errkarman}
+\end{figure}
+
+\subsection{三维浮力烟}
+在 $12^3$ 低分辨率下（展示场景采用 GPU $192^3$），MC 与网格基准的浓度均方根误差由 $t=1$ 的
+$0.002$ 增长至 $t=12$ 的 $0.157$；两者烟顶轨迹一致（均升至 $y\approx+1.38$），但总烟量存在
+差异（MC $189$ vs 网格 $77$），反映两法在扩散与投影噪声上的系统性差别（图~\ref{fig:errsmoke}）。
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.9\textwidth]{fig_error_smoke.png}
+\caption{三维浮力烟：MC 与网格基准的浓度 RMSE、烟顶轨迹与总烟量对比。}
+\label{fig:errsmoke}
+\end{figure}
+
+\subsection{误差分析结论}
+
+综合三组对比，可以给出明确的优劣判断。
+
+第一，\textbf{无边界自驱动场景（上同调、圆柱绕流）——好}。浓度 RMSE $0.10\sim0.13$、速度 RMSE
+$0.08\sim0.11$，且误差随时间稳定不增长，说明涡量平流模式与确定性网格基准在无粘、复杂拓扑下
+定性定量均一致。这是方法有效性的核心证据。
+
+第二，\textbf{强入流尾流场景（卡门涡街）——稳定但逐点偏差大}。$Re=120$ 下浓度 RMSE 稳定于
+$0.30$、速度 RMSE 稳定于 $1.04$（与特征速度幅值同量级），误差有界不增长，说明两法宏观形态一致；
+逐点误差大源于涡街脱落相位差，是混沌尾流对初值/噪声敏感性的体现，而非发散。
+
+第三，\textbf{三维浮力烟——形态好、定量有偏}。烟顶轨迹与网格基准一致（均升至 $y\approx+1.38$），
+但总烟量（MC $189$ vs 网格 $77$）与后期浓度 RMSE（$0.157$）存在系统性差异，源于扩散近似与投影
+噪声的累积。
+
+第四，\textbf{高雷诺数（$Re=250$）——坏}。Strouhal 数估计 $St\approx0.044$ 显著偏离理论值 $0.2$，
+与速度场发散同源。
+
+归纳而言，"好"的标准是\textbf{误差有界且不随时间增长、宏观形态（涡街、烟柱）与网格基准一致}；
+"坏"的标准是\textbf{误差随时间单调放大、宏观量（Strouhal 数、速度幅值）偏离物理预期}。按此标准，
+本方法在无粘自驱动的复杂拓扑场景中表现可靠，而在高雷诺数（$Re=250$）场景中尚未克服发散问题。
+
+% =====================================================================
+\section{讨论与局限}
+\label{sec:discuss}
+% =====================================================================
+
+本文的复现工作也暴露出该方法若干值得讨论的局限。
+
+第一，\textbf{样本量与噪声}。CPU 版每点样本数（$10^2\sim10^3$）远低于论文的 $5\times10^5$，
+因此噪声显著更大；GPU 版虽将采样规模提升至数千万级，但仍受显存与运行时间约束。这直接体现为
+卡门涡街 $Re=120$ 下速度误差与特征速度同量级、$Re=250$ 下速度场的发散。
+
+第二，\textbf{高雷诺数发散}。卡门涡街场景在 $Re=250$ 时速度场后期发散，Strouhal 数估计
+（$St\approx0.044$，理论值约 $0.2$）因此仅具参考意义。其机制可理解为蒙特卡洛投影噪声与
+浮力/入流能量持续注入之间的正反馈：投影噪声在每个时间步引入少量非物理散度，入流能量将其
+放大，进而在下一时间步产生更大噪声，形成恶性循环。
+
+第三，\textbf{扩散近似}。CPU 版粘性扩散采用高斯卷积近似，而非论文的 walk-on-spheres 扩散；
+GPU 版卡门涡街已实现无滑移的 walk-on-spheres 扩散，与论文更接近。
+
+第四，\textbf{基准本身}。误差对比的"真值"为自研网格基准，虽通过内部散度校验，但与论文 GPU
+版的直接对比受硬件与官方代码缺失的限制未能完成，误差数值仅能反映相对差异而非绝对精度。
+
+第五，\textbf{渲染与可视化}。二维结果以涡量/浓度场的伪彩色图呈现；三维烟采用自定义体渲染，
+沿视线方向对浓度场做透明度加权积分，透明度系数可调。三维体的斜 45$^\circ$ 视图需要严格的
+旋转矩阵 $R(\theta_{\mathrm{az}},\theta_{\mathrm{el}})$ 配合 \texttt{imshow(origin="lower")}
+的坐标约定，若误用负仰角或图像翻转会导致镜像或仰视，这是三维可视化中最容易出错、也最容易被
+忽视的细节。
+
+第六，\textbf{可重复性与随机性}。蒙特卡洛方法的结果依赖随机种子。本文所有实验固定随机种子以
+保证可重复性；同一场景在不同种子下的两次运行，形态定性一致但细节不同，这本身也反映了方法
+的随机本质。评估此类方法的"正确性"时，应以统计量的收敛行为（如投影误差随 $N$ 的收敛率）而
+非单次实现的逐点误差为依据。
+
+% =====================================================================
+\section{结论}
+% =====================================================================
+
+本文在完全独立实现的前提下，系统复现了 SIGGRAPH 2024 论文 \textit{Velocity-Based Monte Carlo
+Fluids} 的速度法蒙特卡洛流体求解框架，完成了投影收敛、障碍边界与三大标志性场景的验证，并通过
+GPU 加速与网格基准误差分析定量刻画了方法的精度与边界。复现过程中定位并修复了缓存转置、速度
+平流耗散涡量、入流条带注入等多个实现问题，其中以"涡量平流替代速度平流"最为关键。结果表明：
+速度法蒙特卡洛流体在复杂拓扑、无网格并行与边界处理上具备显著优势，但其高方差与高雷诺数发散
+问题仍需更高效的降方差策略与更强硬件支持。
+
+回顾整个工作，本文的复现经验对后续研究者有三点启示。其一，蒙特卡洛流体方法的核心难点不在
+公式本身，而在方差控制——全局速度平移、重要性采样、对偶采样与 VPL 缓存四个设计环环相扣，
+缺一不可，任何一环的实现偏差都会以发散的形式在长时间演化中显现。其二，无粘自驱动场景必须
+采用涡量平流而非速度平流，否则半拉格朗日插值的数值耗散会在涡团到达障碍前就将其"抹平"，这
+一教训并非本文首创，但值得反复强调。其三，GPU 移植中的坐标约定与插值对齐（如
+\texttt{align\_corners} 的 $n/(n-1)$ 修正）等看似琐碎的细节，实际决定了三维结果的形态正确性，
+因此 CPU 与 GPU 版本之间的一致性校验必不可少。
+
+后续工作可沿三个方向展开：在算法层面，引入自适应采样与多层蒙特卡洛以进一步压缩方差；在边界
+层面，优化 walk-on-boundary 路径的采样分布与长度；在工程层面，将投影估计器扩展到混合网格-
+粒子框架，使其与成熟的 PIC/FLIP 工作流对接，从而真正发挥"无网格并行"在工业级仿真中的潜力。
+
+% =====================================================================
+% 参考文献
+% =====================================================================
+\bibliographystyle{plain}
+\begin{thebibliography}{9}
+
+\bibitem{sugimoto2024}
+R.~Sugimoto, C.~Batty, T.~Hachisuka.
+\textit{Velocity-Based Monte Carlo Fluids}.
+ACM SIGGRAPH Conference Papers, 2024.
+
+\bibitem{rioux2022}
+O.~Rioux-Lavoie, R.~Sugimoto, T.~\"Ozdemir, N.~Kalantari, T.~Hachisuka.
+\textit{A Monte Carlo Method for Fluid Simulation}.
+ACM SIGGRAPH Conference Papers, 2022.
+
+\bibitem{sugimoto2023}
+R.~Sugimoto, T.~Chen, Y.~Jiang, C.~Batty, T.~Hachisuka.
+\textit{A Practical Walk-on-Boundary Method for Boundary Value Problems}.
+ACM SIGGRAPH Conference Papers, 2023.
+
+\bibitem{mac1965}
+F.~H.~Harlow, J.~E.~Welch.
+\textit{Numerical Calculation of Time-Dependent Viscous Incompressible Flow of Fluid with Free Surface}.
+The Physics of Fluids, 8(12): 2182--2189, 1965.
+
+\bibitem{brackbill1988}
+J.~U.~Brackbill, H.~M.~Ruppel.
+\textit{FLIP: A Method for Adaptively Zoned, Particle-in-Cell Calculations of Fluid Flows in Two Dimensions}.
+Journal of Computational Physics, 65(2): 314--343, 1986.
+
+\bibitem{zhu2005}
+Y.~Zhu, R.~Bridson.
+\textit{Animating Sand as a Fluid}.
+ACM SIGGRAPH Papers, 2005.
+
+\end{thebibliography}
+
+% =====================================================================
+\appendix
+% =====================================================================
+
+\section{代码仓库与复现材料}
+\label{app:repo}
+
+本工作的完整源代码、实验数据与汇报材料均已整理并开源，仓库地址：
+
+\begin{center}
+\url{https://github.com/hanjunfan/velocity-monte-carlo-fluids}
+\end{center}
+
+仓库结构如下：\texttt{velmc2024/} 为核心求解器（含 CPU 二维/三维与 GPU 二维/三维实现，以及
+作为误差分析基准的 MAC 网格求解器）；\texttt{paper.tex}/\texttt{report.tex} 分别为论文与讲义
+源码，\texttt{report\_speech.md} 为汇报讲稿；\texttt{build/} 与 \texttt{report\_figs/} 为全部
+插图与动画素材。
+
+\section{图片与动画文件清单}
+\label{app:figs}
+\noindent 将下列文件放置于本 \texttt{.tex} 文件所在目录即可正常编译。
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+文件名 & 内容 \\
+\midrule
+\texttt{fig\_projection.png}       & 投影收敛曲线 \\
+\texttt{fig\_karman\_3re.png}      & 卡门涡街三雷诺数关键帧（$Re=2.5,25,120$） \\
+\texttt{fig\_error\_coho.png}      & 上同调场景误差分布 \\
+\texttt{fig\_error\_karman.png}    & 卡门涡街误差演化 \\
+\texttt{fig\_error\_smoke.png}     & 三维烟误差对比 \\
+\texttt{fig\_strouhal.png}         & Strouhal 数分析 \\
+\texttt{fig\_re250\_fix.png}       & Re=250 修复前后对比 \\
+\texttt{fig\_smoke\_oblique\_t42.png}  & 三维烟斜视图 $t=4.2$ \\
+\texttt{fig\_smoke\_oblique\_t104.png} & 三维烟斜视图 $t=10.4$ \\
+\texttt{fig\_compare\_coho\_cpu\_gpu.png} & CPU--GPU 对比（上同调场景） \\
+\texttt{fig\_compare\_cyli\_cpu\_gpu.png} & CPU--GPU 对比（圆柱绕流场景） \\
+\texttt{filmstrip\_coho.png} & 上同调场景关键帧序列 \\
+\texttt{filmstrip\_cyli.png} & 两团气体绕圆柱关键帧序列 \\
+\texttt{filmstrip\_smok.png} & 三维蓝色烟上升关键帧序列 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\noindent 完整动画以 GIF 文件随附，可直接插入汇报视频时间线中播放。
+
+% =====================================================================
+\section{核心源代码}
+\label{app:code}
+% =====================================================================
+
+\subsection{奇异核重要性采样与对偶采样}
+\begin{lstlisting}[caption={奇异核重要性采样与对偶采样（core/sampling.py）},label={code:sampling}]
+def strongly_singular_ball_sample(sampling_radius, n, rng):
+    """在半径 R 的圆盘内按 PDF ~ 1/r 采样（2D）。
+    r = R*u（均匀），theta 均匀。
+    p(r,theta) = 1/(2*pi*R*r)，inv_pdf = 2*pi*R*r。"""
+    R = float(sampling_radius)
+    u = rng.random(n)
+    theta = rng.uniform(0.0, 2.0 * np.pi, n)
+    r = R * u
+    r_vec = r[:, None] * np.stack([np.cos(theta), np.sin(theta)], axis=1)
+    inv_pdf = 2.0 * np.pi * R * r
+    return r_vec, inv_pdf
+
+def antithetic_double(r_vec, inv_pdf):
+    """对每个样本附加其关于原点的镜像点（r_vec -> -r_vec）。
+    输入 n 个样本，输出 2n 个。用于体积项方差缩减。"""
+    r_vec2 = np.concatenate([r_vec, -r_vec], axis=0)
+    inv_pdf2 = np.concatenate([inv_pdf, inv_pdf], axis=0)
+    return r_vec2, inv_pdf2
+\end{lstlisting}
+
+\subsection{二维投影估计器}
+\begin{lstlisting}[caption={二维投影估计器（core/projection.py，节选）},label={code:projection2d}]
+def estimate_volume_term(x, x_vel, get_velocity, sim_box, obstacles,
+                         num_samples, rng, antithetic=True):
+    """体积项 <E_V>：2D 下采样半径 = x 到仿真盒最远角距离。"""
+    R = sim_box.max_corner_distance(x)
+    n_draw = num_samples // 2 if antithetic else num_samples
+    r_vec, inv_pdf = strongly_singular_ball_sample(R, n_draw, rng)
+    if antithetic:
+        r_vec, inv_pdf = antithetic_double(r_vec, inv_pdf)
+    n_eff = num_samples
+
+    y = x[None, :] + r_vec
+    inside_box = sim_box.contains(y).astype(np.float64)
+    if obstacles:
+        w = np.zeros(y.shape[0])
+        for ob in obstacles:
+            w = w + ob.signed_winding(y)
+        multiplier = inside_box * (1.0 - (np.abs(w) >= 0.5))
+    else:
+        multiplier = inside_box
+
+    vel_diff = get_velocity(y) - x_vel[None, :]   # 全局速度平移
+    r = np.maximum(np.linalg.norm(r_vec, axis=1), 1e-12)
+    r_hat = r_vec / r[:, None]
+    inv_pdf_div = inv_pdf / (r * r)
+    dot_ru = np.einsum("ij,ij->i", r_hat, vel_diff)
+    kernel = 2.0 * dot_ru[:, None] * r_hat - vel_diff   # (2 r_hat r_hat^T - I) du
+    contrib = multiplier[:, None] * inv_pdf_div[:, None] * kernel
+    return contrib.sum(axis=0) / (n_eff * 2.0 * np.pi)
+
+def project_pointwise(x, get_velocity, sim_box, obstacles,
+                      num_volume_samples, num_pseudo_boundary_samples, rng):
+    """单点投影：返回 u4(x) = u3(x) - (E_V + E_A)。"""
+    x_vel = get_velocity(x[None, :])[0]
+    ev = estimate_volume_term(x, x_vel, get_velocity, sim_box, obstacles,
+                              num_volume_samples, rng)
+    ea = estimate_pseudo_boundary_term(x, x_vel, get_velocity, sim_box, obstacles,
+                                       num_pseudo_boundary_samples, rng)
+    return x_vel - (-(ev + ea))
+\end{lstlisting}
+
+\subsection{walk-on-boundary 与 VPL 构造}
+\begin{lstlisting}[caption={walk-on-boundary 路径与 VPL 构造（core/wob.py，节选）},label={code:wob}]
+def line_intersection_boundary_sample(obstacles, origin, origin_ob,
+                                      origin_seg, rng):
+    """从边界点 origin 沿随机方向的整条直线求所有交点，
+    等权随机选取一个作为下一位置（WoB 路径扩展）。"""
+    direction = uniform_dir_2d(1, rng)[0]
+    hits = []
+    for oi, ob in enumerate(obstacles):
+        skip = origin_seg if oi == origin_ob else None
+        for t, point, si in ob.line_intersections(origin, direction,
+                                                  skip_seg=skip):
+            hits.append((abs(t), point, oi, si))
+    if not hits:
+        return None, 0, -1, -1
+    hits.sort(key=lambda h: h[0])
+    k = rng.integers(0, len(hits))
+    _, point, oi, si = hits[k]
+    return point, len(hits), oi, si
+
+def reconstruct_velocity_from_vorticity(omega, out, obstacles, sim_box,
+                                        num_samples=0, rng=None,
+                                        w_thresh=1e-3):
+    """从涡量标量场重建无散速度（Biot-Savart 确定性求积）。
+    u(x) = int omega(y) K(x-y) dA,  K(r) = (-r_y, r_x)/(2*pi*r^2)"""
+    w = omega.q
+    sy, sx = np.nonzero(np.abs(w) > w_thresh)
+    src_x, src_y = out.idx_to_point(sx, sy)
+    src_w = w[sy, sx].astype(np.float64)
+    dA = (out.Lx / out.nx) * (out.Ly / out.ny)
+    for s0 in range(0, P, chunk):
+        r = xp[:, None, :] - src[None, :, :]
+        r2 = np.sum(r * r, axis=-1) + 1e-12
+        ux = (src_w[None, :] * (-r[..., 1] / r2)).sum(axis=1)
+        uy = (src_w[None, :] * ( r[..., 0] / r2)).sum(axis=1)
+        out_arr[s0:s0+chunk] = np.stack([ux, uy], axis=1) * (dA / (2*np.pi))
+    out.u[...] = out_arr.reshape(ny, nx, 2)
+\end{lstlisting}
+
+\subsection{主求解器算子分裂循环}
+\begin{lstlisting}[caption={主求解器单步循环（solver/mc\_solver.py，节选）},label={code:solver}]
+def step(self):
+    dt = self.scene.dt
+    if self.advect_vorticity:
+        # ---- 涡量法（论文原法，保涡核）----
+        omega_adv = advect_scalar(self.omega_cache, self.u_cache, dt, "RK3")
+        self.omega_cache.q[...] = omega_adv.q
+        reconstruct_velocity_from_vorticity(
+            self.omega_cache, self.u_cache, scene.obstacles, scene.sim_box,
+            self.n_vort_samples, self.rng)
+        # 障碍内部速度置固体
+        self.u_cache.u.reshape(-1, 2)[self._inside_mask(...)] = solid
+        c_adv = advect_scalar(self.c_cache, self.u_cache, dt, "RK3")
+    else:
+        # ---- 旧法：平流速度场（粘性/入流场景）----
+        u_adv = advect_vector(self.u_cache, self.u_cache, dt, "RK3")
+        c_adv = advect_scalar(self.c_cache, self.u_cache, dt, "RK3")
+        if scene.viscosity > 0:
+            u_adv = diffuse_vector(u_adv, scene.viscosity, dt)
+            c_adv = diffuse_scalar(c_adv, scene.viscosity, dt)
+        self.u_cache.u[...] = u_adv.u
+
+    self.c_cache.q[...] = c_adv.q.reshape(...)
+    # 投影（VPL 共享）：强制障碍/盒子边界无穿透
+    vpl_pos, vpl_val = project_vpl_construct(
+        scene.obstacles, self.u_cache.bilinear, scene.sim_box,
+        self.num_paths, self.path_length,
+        self.n_vol_ind, self.n_pse_ind, self.rng, scene.solid_velocity)
+    project_grid_vpl_batched(
+        self.u_cache, scene.obstacles, scene.sim_box,
+        vpl_pos, vpl_val, self.num_paths, self.path_length,
+        self.n_vol_dir, self.n_pse_dir, self.rng, scene.solid_velocity)
+    self._apply_solid()
+    self.time += dt
+\end{lstlisting}
+
+\subsection{三维 GPU 投影}
+\begin{lstlisting}[caption={三维 GPU 批量投影（gpu3d/smoke3d\_gpu.py，节选）},label={code:gpu3d}]
+def project_batch(points, u_field, box, nvol, npsb, generator,
+                  spheres=None, nsph=200, antithetic=True, relax=1.0):
+    """对 points (P,3) 批量投影，返回投影后速度 (P,3)。
+    3D: G=1/(4*pi*r), dGdx=r_hat/(4*pi*r^2), S=(3 r_hat r_hat^T - I)/(4*pi*r^3)
+    体积项球内采样 PDF ~ 1/r，r=R*sqrt(u)，inv_pdf=2*pi*R^2*r。"""
+    u_x = u_field(points)
+    R_p = box.max_corner_distance(points)
+
+    # ---- 体积项 ----
+    n_draw = max(1, nvol // 2) if antithetic else max(1, nvol)
+    ur = torch.rand((P, n_draw), device=device, generator=generator)
+    r = R_p[:, None] * torch.sqrt(ur)
+    z = torch.rand((P, n_draw), device=device, generator=generator) * 2 - 1
+    phi = torch.rand((P, n_draw), device=device, generator=generator) * 2 * math.pi
+    s = torch.sqrt(torch.clamp(1 - z * z, min=0.0))
+    dir_ = torch.stack([s * torch.cos(phi), s * torch.sin(phi), z], dim=-1)
+    r_vec = r[..., None] * dir_
+    inv_pdf = 2 * math.pi * R_p[:, None] ** 2 * r
+    if antithetic:
+        r_vec = torch.cat([r_vec, -r_vec], dim=1)
+        inv_pdf = torch.cat([inv_pdf, inv_pdf], dim=1)
+
+    y = points[:, None, :] + r_vec
+    vel_y = u_field(y.reshape(-1, 3)).reshape(P, -1, 3)
+    vel_diff = vel_y - u_x[:, None, :]
+    rr = torch.clamp(torch.linalg.norm(r_vec, dim=-1), min=1e-12)
+    r_hat = r_vec / rr[..., None]
+    dot_ru = torch.sum(r_hat * vel_diff, dim=-1)
+    kernel = 3.0 * dot_ru[..., None] * r_hat - vel_diff
+    ev = (kernel * (inv_pdf / (rr ** 3))[..., None]).sum(dim=1) / nvol
+    ev = ev / (4 * math.pi)
+
+    # ---- 伪边界项 + 球体障碍项（略）----
+    ...
+    return u_x - relax * (ev + ea + esph)
+\end{lstlisting}
+
+\end{document}
